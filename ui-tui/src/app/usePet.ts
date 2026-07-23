@@ -1,5 +1,5 @@
 import { useStdout } from '@hermes/ink'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { PetGrid } from '../components/petSprite.js'
 
@@ -81,6 +81,39 @@ type CacheEntry =
 const FRAME_MS = 160
 const POLL_MS = 2500
 
+type PetSyncWork = (state: PetState) => Promise<void>
+
+/**
+ * Keep the complete cosmetic pet synchronization silent and single-flight. A
+ * stalled gateway must not accumulate one 120-second operation every POLL_MS,
+ * surface failures in the transcript, or fan one response into stale callers.
+ */
+export function createSingleFlightPetSync(work: PetSyncWork) {
+  let inFlight: Promise<void> | null = null
+
+  return (state: PetState): Promise<void> => {
+    if (inFlight) {
+      return inFlight
+    }
+
+    try {
+      inFlight = work(state).catch(() => undefined)
+    } catch {
+      inFlight = Promise.resolve()
+    }
+
+    const current = inFlight
+
+    void current.finally(() => {
+      if (inFlight === current) {
+        inFlight = null
+      }
+    })
+
+    return current
+  }
+}
+
 // Only the standalone TUI owns a real terminal it can splat image escapes into;
 // when piped (or running under the dashboard PTY the gateway resolves to
 // half-blocks anyway) we never ask for graphics.
@@ -107,7 +140,7 @@ export interface PetRender {
  * live. The frame cache is keyed by `slug:state` so a switch re-pulls cleanly.
  */
 export function usePet(): PetRender {
-  const { rpc } = useGateway()
+  const { gw } = useGateway()
   const { write } = useStdout()
   const [enabled, setEnabled] = useState(false)
   const [grid, setGrid] = useState<PetGrid | null>(null)
@@ -191,10 +224,10 @@ export function usePet(): PetRender {
 
   // Fetch + cache one (slug, state). `pet.cells` resolves the active pet from
   // config, so its `slug`/`enabled` are the source of truth.
-  const sync = useCallback(
+  const syncWork = useCallback(
     async (state: PetState) => {
       try {
-        const res = (await rpc('pet.cells', { graphics: IS_TTY, state })) as PetCellsResult | null
+        const res = await gw.request<PetCellsResult>('pet.cells', { graphics: IS_TTY, state })
 
         if (!res) {
           return
@@ -247,8 +280,10 @@ export function usePet(): PetRender {
         // cosmetic — ignore RPC failures
       }
     },
-    [rpc, releaseKitty]
+    [gw, releaseKitty]
   )
+
+  const sync = useMemo(() => createSingleFlightPetSync(syncWork), [syncWork])
 
   // Pull frames whenever the state changes (if not already cached for the
   // active pet), plus a steady poll that catches adopt/switch/disable.
